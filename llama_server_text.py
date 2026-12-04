@@ -32,6 +32,7 @@ import contextlib
 import io
 import json
 import os
+import secrets
 import shlex
 import signal
 import subprocess
@@ -322,6 +323,24 @@ def _print_device_info(log_path):
             print("[llama-server]", line.strip())
 
 
+# Random key generated once per ComfyUI session: only this node can talk to the llama-server it starts
+# (other local programs cannot use the port). /health stays public in llama.cpp.
+_API_KEY = secrets.token_urlsafe(24)
+
+# Options a shared workflow must not be able to change through extra_args.
+_BLOCKED_ARGS = {"--host", "--port", "--api-key", "--api-key-file", "-hf", "-hfr", "--hf-repo",
+                 "--hf-file", "-hff", "--model-url", "-mu", "-m", "--model"}
+
+
+def _check_extra_args(tokens):
+    for t in tokens:
+        if t.split("=", 1)[0] in _BLOCKED_ARGS:
+            raise ValueError(
+                f"extra_args may not contain '{t}': this option is managed by the node "
+                "(use the dedicated fields instead)."
+            )
+
+
 def _check_server_exe(path):
     """Safety guard: a workflow shared by someone else must not be able to launch arbitrary programs."""
     name = os.path.basename(path).lower()
@@ -451,7 +470,7 @@ def _build_cmd(exe, model_path, mmproj_path, port, ctx, ngl, extra,
         exe, "-m", model_path,
         "--host", "127.0.0.1", "--port", str(int(port)),
         "-c", str(int(ctx)), "-ngl", str(int(ngl)),
-        "--jinja",
+        "--jinja", "--no-webui", "--api-key", _API_KEY,
     ]
     if model_gpu.startswith("GPU"):
         cmd += ["--device", f"{prefix}{model_gpu.split()[1]}"]
@@ -463,7 +482,9 @@ def _build_cmd(exe, model_path, mmproj_path, port, ctx, ngl, extra,
             cmd += ["--mmproj-device", f"{prefix}{mmproj_gpu.split()[1]}"]
         # "same as model": no flag, llama.cpp follows the model's --device
     if extra.strip():
-        cmd += shlex.split(extra, posix=(os.name != "nt"))
+        tokens = shlex.split(extra, posix=(os.name != "nt"))
+        _check_extra_args(tokens)
+        cmd += tokens
     return cmd
 
 
@@ -494,7 +515,8 @@ def _generate_stream(port, payload, max_tokens):
     req = urllib.request.Request(
         _base(port) + "/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                 "Authorization": f"Bearer {_API_KEY}"},
     )
     try:
         resp = urllib.request.urlopen(req, timeout=3600)
