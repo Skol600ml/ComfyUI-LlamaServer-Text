@@ -1,0 +1,5 @@
+{
+  "_comment": "Extra llama-server arguments applied automatically when the model file name contains the key (case-insensitive). The 'extra_args' field of the node is added after these. Keys starting with _ are ignored.",
+  "qwen4": "-fa on -ot per_layer_token_embd=CPU --lazy-mode on --n-cpu-moe 18 --spec-type draft-mtp --spec-draft-n-max 2",
+  "26b-a4b": "-fa on -ub 2048 --n-cpu-moe 6"
+}
