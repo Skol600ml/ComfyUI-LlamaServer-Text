@@ -464,6 +464,82 @@ def _ensure_server(cmd, port, timeout=900):
     raise TimeoutError(f"llama-server was not ready after {timeout}s. See {log_path}")
 
 
+_PRESETS_FILE = os.path.join(_HERE, "model_presets.json")
+
+
+def _model_preset(model_path):
+    """Extra llama-server arguments for a specific model, from model_presets.json.
+
+    The file maps a text found in the model file name (case-insensitive) to a string of arguments,
+    e.g. {"qwen4": "-fa on --n-cpu-moe 18"}. When several keys match, the longest one wins.
+    Returns (key, args) or (None, "").
+    """
+    try:
+        with open(_PRESETS_FILE, "r", encoding="utf-8") as f:
+            presets = json.load(f)
+    except FileNotFoundError:
+        return None, ""
+    except Exception as e:
+        print(f"[llama-server] could not read {_PRESETS_FILE}: {e}")
+        return None, ""
+    name = os.path.basename(model_path).lower()
+    best = None
+    for key, args in presets.items():
+        if key.startswith("_") or not isinstance(args, str):
+            continue  # keys starting with "_" are comments
+        if key.lower() in name and (best is None or len(key) > len(best[0])):
+            best = (key, args)
+    return best if best else (None, "")
+
+
+# Flags that may legitimately appear several times (their values add up), so they are never replaced.
+_REPEATABLE = {"-ot", "--override-tensor", "--lora", "--lora-scaled", "--override-kv", "--control-vector",
+               "--control-vector-scaled", "--device-draft", "--tensor-split-draft"}
+_ALIASES = {"-fa": "--flash-attn", "-t": "--threads", "-tb": "--threads-batch", "-c": "--ctx-size",
+            "-ngl": "--n-gpu-layers", "--gpu-layers": "--n-gpu-layers", "-sm": "--split-mode",
+            "-ts": "--tensor-split", "-b": "--batch-size", "-ub": "--ubatch-size", "-np": "--parallel",
+            "-ctk": "--cache-type-k", "-ctv": "--cache-type-v", "-dev": "--device", "-mg": "--main-gpu"}
+
+
+def _group_args(tokens):
+    """Split ['-fa','on','--n-cpu-moe','18'] into [('-fa',['on']), ('--n-cpu-moe',['18'])]."""
+    groups = []
+    for t in tokens:
+        is_flag = t.startswith("-") and len(t) > 1 and not t[1].isdigit() and t[1] != "."
+        if is_flag:
+            groups.append((t, []))
+        elif groups:
+            groups[-1][1].append(t)
+        else:
+            groups.append((None, [t]))
+    return groups
+
+
+def _flag_id(flag):
+    if flag is None:
+        return None
+    base = flag.split("=", 1)[0]
+    return _ALIASES.get(base, base)
+
+
+def _merge_preset(preset_tokens, extra_tokens):
+    """extra_args wins over the preset: a flag given in both is taken from extra_args only.
+
+    llama.cpp does not always let the last occurrence win (--n-cpu-moe and -ot accumulate), so the
+    preset's copy is removed here instead of relying on that. Repeatable flags (-ot, --lora...) are kept.
+    Returns (merged_tokens, names_of_overridden_flags).
+    """
+    extra_ids = {_flag_id(f) for f, _ in _group_args(extra_tokens) if f}
+    kept, overridden = [], []
+    for flag, vals in _group_args(preset_tokens):
+        fid = _flag_id(flag)
+        if flag and fid in extra_ids and fid not in _REPEATABLE and flag not in _REPEATABLE:
+            overridden.append(flag)
+            continue
+        kept += ([flag] if flag else []) + vals
+    return kept + list(extra_tokens), overridden
+
+
 def _build_cmd(exe, model_path, mmproj_path, port, ctx, ngl, extra,
                model_gpu, mmproj_gpu, prefix):
     cmd = [
@@ -481,10 +557,22 @@ def _build_cmd(exe, model_path, mmproj_path, port, ctx, ngl, extra,
         elif mmproj_gpu.startswith("GPU"):
             cmd += ["--mmproj-device", f"{prefix}{mmproj_gpu.split()[1]}"]
         # "same as model": no flag, llama.cpp follows the model's --device
-    if extra.strip():
-        tokens = shlex.split(extra, posix=(os.name != "nt"))
-        _check_extra_args(tokens)
-        cmd += tokens
+    # Per-model preset + the extra_args field. A flag given in extra_args replaces the preset's copy;
+    # "--no-preset" in extra_args skips the preset entirely (it is handled here, not passed to llama.cpp).
+    extra_tokens = shlex.split(extra, posix=(os.name != "nt")) if extra.strip() else []
+    skip_preset = "--no-preset" in extra_tokens
+    extra_tokens = [t for t in extra_tokens if t != "--no-preset"]
+    _check_extra_args(extra_tokens)
+    key, preset = (None, "") if skip_preset else _model_preset(model_path)
+    preset_tokens = shlex.split(preset, posix=(os.name != "nt")) if preset.strip() else []
+    _check_extra_args(preset_tokens)
+    merged, overridden = _merge_preset(preset_tokens, extra_tokens)
+    if preset_tokens:
+        note = f" (replaced by extra_args: {', '.join(overridden)})" if overridden else ""
+        print(f"[llama-server] preset '{key}' applied{note}")
+    elif skip_preset:
+        print("[llama-server] --no-preset: model preset skipped")
+    cmd += merged
     return cmd
 
 
