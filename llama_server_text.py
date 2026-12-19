@@ -610,7 +610,7 @@ def _generate_stream(port, payload, max_tokens):
         resp = urllib.request.urlopen(req, timeout=3600)
     except urllib.error.HTTPError as e:
         err = e.read().decode("utf-8", "replace")[:1500]
-        raise RuntimeError(f"llama-server respondeu HTTP {e.code}: {err}")
+        raise RuntimeError(f"llama-server returned HTTP {e.code}: {err}")
 
     content, reasoning, n = [], [], 0
     pbar = _progress_bar(max_tokens)

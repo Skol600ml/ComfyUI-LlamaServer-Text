@@ -6,3 +6,4 @@ llama_server_*.pid
 .idea/
 .DS_Store
 Thumbs.db
+model_presets.local.json
